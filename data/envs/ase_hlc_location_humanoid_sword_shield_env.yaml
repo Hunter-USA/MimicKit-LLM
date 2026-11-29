@@ -25,8 +25,6 @@ tar_change_time_min: 5.0
 tar_change_time_max: 10.0
 tar_dist_max: 10.0
 
-metric_reach_dist: 0.5 # m
-
 motion_file: "data/datasets/dataset_humanoid_sword_shield_locomotion.yaml"
 
 reward_pose_w: 0.5
@@ -41,8 +39,4 @@ reward_root_pose_scale: 5.0
 reward_root_vel_scale: 1.0
 reward_key_pos_scale: 10.0
 
-enable_metrics: True
-metric_reach_dist: 0.5        # m, Location
-metric_skip_time: 1.0         # s, Steering
-metric_vel_tol: 0.3           # m/s, Steering
-metric_face_tol_deg: 30.0     # degrees, Steering
+metric_reach_dist: 0.5 # m

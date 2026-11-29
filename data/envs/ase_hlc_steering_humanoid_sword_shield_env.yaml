@@ -46,7 +46,6 @@ reward_steering_face_w: 0.3
 
 reward_steering_vel_scale: 2.0
 
-enable_metrics: True
 metric_skip_time: 1.0         # s
 metric_vel_tol: 0.3           # m/s
 metric_face_tol_deg: 30.0     # degrees

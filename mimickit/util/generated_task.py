@@ -33,10 +33,10 @@ class GeneratedTask():
 
         self._path = os.path.abspath(path)
         with open(self._path, "rb") as f:
-            src = f.read()
-        self._hash = hashlib.sha256(src).hexdigest()[:HASH_LEN]
+            self._src = f.read()
+        self._hash = hashlib.sha256(self._src).hexdigest()[:HASH_LEN]
 
-        self._module = self._load_module(src)
+        self._module = self._load_module(self._src)
         self._reward_fn = self._find_fn("REWARD_FN", DEFAULT_REWARD_FN)
         self._success_fn = self._find_fn("SUCCESS_FN", DEFAULT_SUCCESS_FN)
 
@@ -56,6 +56,16 @@ class GeneratedTask():
 
     def get_term_names(self):
         return list(self._term_names) if (self._term_names is not None) else None
+
+    def save_source(self, out_dir):
+        """
+        Write the exact bytes that were hashed and executed, so editing the original
+        file later can't change the record of what a run trained on.
+        """
+        out_file = os.path.join(out_dir, "task_code_{}.py".format(self._hash))
+        with open(out_file, "wb") as f:
+            f.write(self._src)
+        return out_file
 
     def init_terms(self, state):
         """
@@ -90,13 +100,13 @@ class GeneratedTask():
         Logger.print("Generated task reward terms: {}".format(term_names))
         return
 
-    def compute_reward(self, state):
+    def compute_reward(self, state, mask=None):
         self._check_initialized()
 
         n = self._get_batch_size(state)
         out = self._reward_fn(state)
         total, terms = self._check_reward_structure(out, n, expected_names=self._raw_names)
-        self._check_reward_values(total, terms)
+        self._check_reward_values(total, terms, mask)
         return total, terms
 
     def check_success(self, state):
@@ -211,12 +221,14 @@ class GeneratedTask():
                 self._path, label, n, self._describe(val)))
         return
 
-    def _check_reward_values(self, total, terms):
+    def _check_reward_values(self, total, terms, mask=None):
         lo = self._reward_min - self._tol
         hi = self._reward_max + self._tol
 
         vals = torch.stack([total.float()] + [terms[raw_name].float() for raw_name in self._raw_names])
         ok = torch.isfinite(vals) & (vals >= lo) & (vals <= hi)
+        if (mask is not None):
+            ok = ok | ~mask
 
         # a single GPU sync per call
         if (not bool(torch.all(ok))):

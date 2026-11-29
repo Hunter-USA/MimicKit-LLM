@@ -70,6 +70,11 @@ def save_config_files(args, out_dir):
         copy_file_to_dir(agent_file, "agent_config.yaml", out_dir)
     return
 
+def save_task_code(env, out_dir):
+    if (mp_util.is_root_proc() and hasattr(env, "save_task_code")):
+        env.save_task_code(out_dir)
+    return
+
 def create_output_dir(out_dir):
     if (mp_util.is_root_proc()):
         if (out_dir != "" and (not os.path.exists(out_dir))):
@@ -119,6 +124,7 @@ def run(rank, num_procs, device, master_port, args):
 
     if (mode == "train"):
         save_config_files(args, out_dir)
+        save_task_code(env, out_dir)
         train(agent=agent, max_samples=max_samples, out_dir=out_dir, 
               save_int_models=save_int_models, logger_type=logger_type)
         
