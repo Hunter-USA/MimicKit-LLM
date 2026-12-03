@@ -3,6 +3,10 @@ Loads, checks and tracks one LLM-generated task module.
 
 Its reward is checked on every call (structure, finite, within [reward_min, reward_max]), 
 and per-term means plus the success fraction are tracked under fixed diagnostic keys.
+
+With success_path, check_success comes from a separate fixed file (SuccessCheck) instead of the
+module, so every candidate in a loop is measured by the same success check. The module then
+needs only compute_reward; a check_success of its own is ignored.
 """
 
 import hashlib
@@ -22,30 +26,19 @@ TERM_PREFIX = "rew_"
 SUCC_KEY = "llm_succ_frac"
 HASH_LEN = 12
 
-class GeneratedTask():
-    def __init__(self, path, reward_min=0.0, reward_max=1.0, tol=1e-4):
-        # bounds come from the caller (code or env config), never from the generated
-        # file, so a candidate can't widen its own allowed range
-        self._reward_min = float(reward_min)
-        self._reward_max = float(reward_max)
-        self._tol = float(tol)
-        assert(self._reward_max >= self._reward_min)
+TASK_CODE_PREFIX = "task_code_"
+SUCCESS_CODE_PREFIX = "success_code_"
 
-        self._path = os.path.abspath(path)
-        with open(self._path, "rb") as f:
-            self._src = f.read()
-        self._hash = hashlib.sha256(self._src).hexdigest()[:HASH_LEN]
 
-        self._module = self._load_module(self._src)
-        self._reward_fn = self._find_fn("REWARD_FN", DEFAULT_REWARD_FN)
-        self._success_fn = self._find_fn("SUCCESS_FN", DEFAULT_SUCCESS_FN)
+class SuccessCheck():
+    """
+    A fixed check_success, loaded from its own file. Other functions in the file are ignored.
+    """
+    def __init__(self, path):
+        self._path, self._src, self._hash, self._module = _load_source(path, "llm_success")
+        self._success_fn = _find_fn(self._module, self._path, "SUCCESS_FN", DEFAULT_SUCCESS_FN)
 
-        self._raw_names = None
-        self._term_names = None
-        self._term_tracker = None
-        self._succ_tracker = None
-
-        Logger.print("Loaded generated task {} (sha256 {})".format(self._path, self._hash))
+        Logger.print("Loaded success check {} (sha256 {})".format(self._path, self._hash))
         return
 
     def get_path(self):
@@ -53,6 +46,64 @@ class GeneratedTask():
 
     def get_hash(self):
         return self._hash
+
+    def check(self, state):
+        n = state["root_pos"].shape[0]
+        success = self._success_fn(state)
+        _check_success_tensor(success, n, self._path)
+        return success
+
+    def save_source(self, out_dir):
+        # the exact bytes that were hashed and executed
+        out_file = os.path.join(out_dir, "{}{}.py".format(SUCCESS_CODE_PREFIX, self._hash))
+        with open(out_file, "wb") as f:
+            f.write(self._src)
+        return out_file
+
+
+class GeneratedTask():
+    def __init__(self, path, reward_min=0.0, reward_max=1.0, tol=1e-4, success_path=None):
+        # bounds come from the caller (code or env config), never from the generated
+        # file, so a candidate can't widen its own allowed range
+        self._reward_min = float(reward_min)
+        self._reward_max = float(reward_max)
+        self._tol = float(tol)
+        assert(self._reward_max >= self._reward_min)
+
+        self._path, self._src, self._hash, self._module = _load_source(path, "llm_task")
+        self._reward_fn = _find_fn(self._module, self._path, "REWARD_FN", DEFAULT_REWARD_FN)
+
+        Logger.print("Loaded generated task {} (sha256 {})".format(self._path, self._hash))
+
+        if (success_path is None):
+            self._success = None
+            self._success_fn = _find_fn(self._module, self._path, "SUCCESS_FN", DEFAULT_SUCCESS_FN)
+        else:
+            self._success = SuccessCheck(success_path)
+            self._success_fn = None
+            if (_has_fn(self._module, "SUCCESS_FN", DEFAULT_SUCCESS_FN)):
+                Logger.print("Note: {} defines its own check_success; it is ignored, and the fixed success "
+                             "check {} (sha256 {}) is used.".format(self._path, self._success.get_path(),
+                                                                   self._success.get_hash()))
+
+        self._raw_names = None
+        self._term_names = None
+        self._term_tracker = None
+        self._succ_tracker = None
+        return
+
+    def get_path(self):
+        return self._path
+
+    def get_hash(self):
+        return self._hash
+
+    def get_success_path(self):
+        return self._success.get_path() if (self._success is not None) else None
+
+    def get_success_hash(self):
+        # the fixed success check's hash, or None if the module's own check_success is used
+        return self._success.get_hash() if (self._success is not None) else None
 
     def get_term_names(self):
         return list(self._term_names) if (self._term_names is not None) else None
@@ -62,9 +113,11 @@ class GeneratedTask():
         Write the exact bytes that were hashed and executed, so editing the original
         file later can't change the record of what a run trained on.
         """
-        out_file = os.path.join(out_dir, "task_code_{}.py".format(self._hash))
+        out_file = os.path.join(out_dir, "{}{}.py".format(TASK_CODE_PREFIX, self._hash))
         with open(out_file, "wb") as f:
             f.write(self._src)
+        if (self._success is not None):
+            self._success.save_source(out_dir)
         return out_file
 
     def init_terms(self, state):
@@ -110,12 +163,12 @@ class GeneratedTask():
         return total, terms
 
     def check_success(self, state):
+        if (self._success is not None):
+            return self._success.check(state)
+
         n = self._get_batch_size(state)
         success = self._success_fn(state)
-
-        if (not torch.is_tensor(success) or success.dtype != torch.bool or list(success.shape) != [n]):
-            raise ValueError("{}: check_success must return a torch.bool tensor [N] with N={}, got {}".format(
-                self._path, n, self._describe(success)))
+        _check_success_tensor(success, n, self._path)
         return success
 
     def update(self, terms, success, mask):
@@ -151,37 +204,6 @@ class GeneratedTask():
             diag[name] = means[i]
         diag[SUCC_KEY] = means[-1]
         return diag
-
-    def _load_module(self, src):
-        # a unique name per content keeps candidates loaded in one process from
-        # overwriting each other in sys.modules
-        name = "llm_task_{}".format(self._hash)
-        spec = importlib.util.spec_from_file_location(name, self._path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-
-        # execute the bytes that were hashed, rather than spec.loader.exec_module, which
-        # re-reads the file and may reuse a stale __pycache__ .pyc (validated only by
-        # mtime and size), so the logged hash is always the code that runs
-        try:
-            exec(compile(src, self._path, "exec"), module.__dict__)
-        except BaseException:
-            sys.modules.pop(name, None)
-            raise
-
-        return module
-
-    def _find_fn(self, attr_name, default_name):
-        fn_name = getattr(self._module, attr_name, default_name)
-        if (not isinstance(fn_name, str)):
-            raise ValueError("{}: {} must be a string, got {}".format(self._path, attr_name, type(fn_name).__name__))
-
-        fn = getattr(self._module, fn_name, None)
-        if (fn is None):
-            raise ValueError("{}: function '{}' not found".format(self._path, fn_name))
-        if (isinstance(fn, type) or not callable(fn)):
-            raise ValueError("{}: '{}' is not a function ({})".format(self._path, fn_name, type(fn).__name__))
-        return fn
 
     def _check_initialized(self):
         if (self._raw_names is None):
@@ -249,6 +271,61 @@ class GeneratedTask():
         return TERM_PREFIX + name
 
     def _describe(self, val):
-        if (torch.is_tensor(val)):
-            return "tensor {} {}".format(val.dtype, list(val.shape))
-        return type(val).__name__
+        return _describe(val)
+
+
+def _load_source(path, prefix):
+    """
+    Reads, hashes and executes a file; returns (abs path, bytes, hash, module). It executes the
+    bytes that were hashed, rather than spec.loader.exec_module, which re-reads the file and may
+    reuse a stale __pycache__ .pyc (validated only by mtime and size), so the logged hash is always
+    the code that runs.
+    """
+    path = os.path.abspath(path)
+    with open(path, "rb") as f:
+        src = f.read()
+    code_hash = hashlib.sha256(src).hexdigest()[:HASH_LEN]
+
+    # a unique name per content keeps files loaded in one process from overwriting each other in
+    # sys.modules; the prefix keeps a task module and a success file with the same bytes apart
+    name = "{}_{}".format(prefix, code_hash)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        exec(compile(src, path, "exec"), module.__dict__)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return path, src, code_hash, module
+
+def _fn_name(module, path, attr_name, default_name):
+    fn_name = getattr(module, attr_name, default_name)
+    if (not isinstance(fn_name, str)):
+        raise ValueError("{}: {} must be a string, got {}".format(path, attr_name, type(fn_name).__name__))
+    return fn_name
+
+def _find_fn(module, path, attr_name, default_name):
+    fn_name = _fn_name(module, path, attr_name, default_name)
+    fn = getattr(module, fn_name, None)
+    if (fn is None):
+        raise ValueError("{}: function '{}' not found".format(path, fn_name))
+    if (isinstance(fn, type) or not callable(fn)):
+        raise ValueError("{}: '{}' is not a function ({})".format(path, fn_name, type(fn).__name__))
+    return fn
+
+def _has_fn(module, attr_name, default_name):
+    fn_name = getattr(module, attr_name, default_name)
+    fn = getattr(module, fn_name, None) if isinstance(fn_name, str) else None
+    return fn is not None and callable(fn) and not isinstance(fn, type)
+
+def _check_success_tensor(success, n, path):
+    if (not torch.is_tensor(success) or success.dtype != torch.bool or list(success.shape) != [n]):
+        raise ValueError("{}: check_success must return a torch.bool tensor [N] with N={}, got {}".format(
+            path, n, _describe(success)))
+    return
+
+def _describe(val):
+    if (torch.is_tensor(val)):
+        return "tensor {} {}".format(val.dtype, list(val.shape))
+    return type(val).__name__

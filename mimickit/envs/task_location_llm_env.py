@@ -17,6 +17,8 @@ class TaskLocationLLMEnv(task_location_metric_env.TaskLocationMetricEnv):
 
     def __init__(self, env_config, engine_config, num_envs, device, visualize, record_video=False):
         self._task_code_file = env_config["task_code_file"]
+        # optional fixed check_success, used in place of the module's own (the LLM loop sets it)
+        self._success_code_file = env_config.get("success_code_file", None)
         self._llm_debug_compare = env_config.get("llm_debug_compare", False)
 
         super().__init__(env_config=env_config, engine_config=engine_config,
@@ -26,7 +28,7 @@ class TaskLocationLLMEnv(task_location_metric_env.TaskLocationMetricEnv):
         # the steps below read the engine, which only exists after the parent's setup
         task_state.check_key_bodies(env_config["key_bodies"])
 
-        self._llm_task = generated_task.GeneratedTask(self._task_code_file)
+        self._llm_task = generated_task.GeneratedTask(self._task_code_file, success_path=self._success_code_file)
         self._llm_task.init_terms(self._build_task_state(self._read_raw_state()))
 
         # largest |MimicKit reward - generated reward| since the last reset

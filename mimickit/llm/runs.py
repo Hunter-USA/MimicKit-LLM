@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -26,6 +27,8 @@ RUN_INFO_FILE = "run_info.json"
 LOG_FILE = "log.txt"
 LLM_SUCC_COL = "Llm_Succ_Frac"
 HASH_LEN = 12 # same as generate.py and util/generated_task.py
+TASK_CODE_PREFIX = "task_code_"       # util/generated_task.py names the saved copies
+SUCCESS_CODE_PREFIX = "success_code_"
 
 STATUS_FINISHED = "finished"
 STATUS_FAILED = "failed"
@@ -86,22 +89,53 @@ def _repo_rel(path):
 ###==========================env config===========================###
 #####################################################################
 
-def write_env_config(code_file, base_env_config, out_file):
-    # a copy of the base env YAML with only the task_code_file line changed
+def write_env_config(code_file, base_env_config, out_file, success_code_file=None):
+    """
+    A copy of the base env YAML with only the task_code_file line changed. With success_code_file,
+    the success_code_file line is set too: replaced if the base has one, else added right after
+    task_code_file. Without it, any success_code_file line in the base is left as it is.
+    """
     with open(abs_path(base_env_config), "r", encoding="utf-8") as f:
         text = f.read()
 
-    code_path = _repo_rel(code_file) if os.path.isabs(code_file) else code_file.replace("\\", "/")
-    line = 'task_code_file: "{}"'.format(code_path)
-    text, n = re.subn(r"^task_code_file:.*$", line, text, flags=re.MULTILINE)
-    if (n != 1):
-        raise ValueError("expected one task_code_file line in {}, found {}".format(base_env_config, n))
+    text = _set_yaml_line(text, "task_code_file", code_file, base_env_config)
+
+    if (success_code_file is not None):
+        if (re.search(r"^success_code_file:", text, flags=re.MULTILINE)):
+            text = _set_yaml_line(text, "success_code_file", success_code_file, base_env_config)
+        else:
+            line = "success_code_file: {}".format(_yaml_path(success_code_file))
+            text = re.sub(r"^(task_code_file:.*)$", lambda m: m.group(1) + "\n" + line, text,
+                          count=1, flags=re.MULTILINE)
 
     out_file = abs_path(out_file)
     os.makedirs(os.path.dirname(out_file), exist_ok=True)
     with open(out_file, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     return
+
+def _set_yaml_line(text, key, path, base_env_config):
+    line = "{}: {}".format(key, _yaml_path(path))
+    text, n = re.subn(r"^{}:.*$".format(re.escape(key)), lambda m: line, text, flags=re.MULTILINE)
+    if (n != 1):
+        raise ValueError("expected one {} line in {}, found {}".format(key, base_env_config, n))
+    return text
+
+def _yaml_path(path):
+    """
+    A path as a YAML value: repo-relative with "/" separators (a relative path is taken as
+    relative to the repo root, like run.py's working directory), in single quotes with any ' doubled.
+    In a single-quoted YAML string a backslash is an ordinary character, never an escape.
+    """
+    path = str(path)
+    if (os.path.isabs(path)):
+        try:
+            path = rel_path(path)
+        except ValueError:
+            # another drive on Windows: keep it absolute
+            path = os.path.normpath(path)
+    path = posixpath.normpath(path.replace("\\", "/"))
+    return "'{}'".format(path.replace("'", "''"))
 
 
 #####################################################################
@@ -144,11 +178,12 @@ def tail_file(path, n_lines=40, max_bytes=65536):
     return "\n".join(lines[-n_lines:])
 
 def train_module(code_file, task, out_dir, env_file, log_file, num_envs, max_samples, rand_seed,
-                 save_int_models=True):
+                 save_int_models=True, success_code_file=None):
     """
     Trains one task module and writes run_info.json into out_dir. It doesn't skip finished runs
     (callers check is_run_finished first), and it never raises for a failed run: a nonzero exit code,
     a process that can't start, or a run with no log rows is recorded as failed with the log tail.
+    success_code_file is a fixed check_success that the env uses in place of the module's own.
     """
     t = get_task(task)
     out_dir = abs_path(out_dir)
@@ -159,7 +194,7 @@ def train_module(code_file, task, out_dir, env_file, log_file, num_envs, max_sam
     if (os.path.isfile(info_file)):
         os.remove(info_file)
 
-    write_env_config(code_file, t["env_config"], env_file)
+    write_env_config(code_file, t["env_config"], env_file, success_code_file=success_code_file)
     cmd = build_train_cmd(t["arg_file"], env_file, out_dir, num_envs, max_samples, rand_seed,
                           save_int_models=save_int_models)
 
@@ -183,6 +218,9 @@ def train_module(code_file, task, out_dir, env_file, log_file, num_envs, max_sam
     info = {"status": status, "returncode": returncode, "task": task,
             "code_file": _repo_rel(code_file), "code_hash": code_hash(code_file),
             "saved_hashes": saved_code_hashes(out_dir),
+            "success_code_file": _repo_rel(success_code_file) if (success_code_file is not None) else None,
+            "success_hash": code_hash(success_code_file) if (success_code_file is not None) else None,
+            "saved_success_hashes": saved_success_hashes(out_dir),
             "samples": _samples(final),
             "max_samples": max_samples, "seconds": round(seconds, 1), "hours": round(seconds / 3600.0, 3),
             "started": started, "ended": _now(), "cmd": cmd,
@@ -209,11 +247,18 @@ def code_hash(code_file):
 
 def saved_code_hashes(out_dir):
     # the hashes of the task_code_<hash>.py copies the LLM env saved into a run folder
+    return _saved_hashes(out_dir, TASK_CODE_PREFIX)
+
+def saved_success_hashes(out_dir):
+    # the hashes of the success_code_<hash>.py copies (a fixed success check) the LLM env saved
+    return _saved_hashes(out_dir, SUCCESS_CODE_PREFIX)
+
+def _saved_hashes(out_dir, prefix):
     out_dir = abs_path(out_dir)
     if (not os.path.isdir(out_dir)):
         return []
-    return sorted(f[len("task_code_"):-len(".py")] for f in os.listdir(out_dir)
-                  if (f.startswith("task_code_") and f.endswith(".py")))
+    return sorted(f[len(prefix):-len(".py")] for f in os.listdir(out_dir)
+                  if (f.startswith(prefix) and f.endswith(".py")))
 
 def write_run_info(out_dir, info):
     path = os.path.join(abs_path(out_dir), RUN_INFO_FILE)

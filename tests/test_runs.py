@@ -94,13 +94,13 @@ class EnvConfigTest(unittest.TestCase):
         runs.write_env_config("output\\x\\attempt_1.py", self.base, self.out)
         with open(self.out, "r", encoding="utf-8", newline="") as f:
             text = f.read()
-        self.assertEqual(text, self.BASE.replace('"old.py"', '"output/x/attempt_1.py"'))
+        self.assertEqual(text, self.BASE.replace('"old.py"', "'output/x/attempt_1.py'"))
 
     def test_absolute_code_file_becomes_repo_relative(self):
         self._write_base(self.BASE)
         runs.write_env_config(os.path.join(runs.REPO_DIR, "output", "a.py"), self.base, self.out)
         with open(self.out, "r", encoding="utf-8") as f:
-            self.assertIn('task_code_file: "output/a.py"\n', f.read())
+            self.assertIn("task_code_file: 'output/a.py'\n", f.read())
 
     def test_zero_or_two_lines_raise(self):
         for text in ["env_name: x\n", 'task_code_file: "a"\ntask_code_file: "b"\n']:
@@ -108,11 +108,56 @@ class EnvConfigTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runs.write_env_config("a.py", self.base, self.out)
 
+    def test_success_file_inserted_after_task_code_file(self):
+        self._write_base(self.BASE)
+        runs.write_env_config("output/x/attempt_1.py", self.base, self.out, success_code_file="output/x/success.py")
+        with open(self.out, "r", encoding="utf-8", newline="") as f:
+            text = f.read()
+        self.assertEqual(text, self.BASE.replace('task_code_file: "old.py"\n',
+                                                 "task_code_file: 'output/x/attempt_1.py'\n"
+                                                 "success_code_file: 'output/x/success.py'\n"))
+
+    def test_success_file_replaces_existing_line(self):
+        self._write_base(self.BASE + 'success_code_file: "old_success.py"\n')
+        runs.write_env_config("a.py", self.base, self.out, success_code_file="output/s.py")
+        with open(self.out, "r", encoding="utf-8") as f:
+            text = f.read()
+        self.assertEqual(text.count("success_code_file:"), 1)
+        self.assertIn("success_code_file: 'output/s.py'\n", text)
+
+    def test_no_success_file_leaves_base_line(self):
+        self._write_base(self.BASE + "success_code_file: 'keep.py'\n")
+        runs.write_env_config("a.py", self.base, self.out)
+        with open(self.out, "r", encoding="utf-8") as f:
+            self.assertIn("success_code_file: 'keep.py'\n", f.read())
+        self._write_base(self.BASE)
+        runs.write_env_config("a.py", self.base, self.out)
+        with open(self.out, "r", encoding="utf-8") as f:
+            self.assertNotIn("success_code_file", f.read())
+
+    def test_paths_read_back_with_yaml(self):
+        # backslashes are escapes inside double-quoted YAML, so Windows paths must not end up there
+        import yaml
+        cases = [
+            ("output\\loop\\location\\run 1\\cand_0\\a.py", "output/loop/location/run 1/cand_0/a.py"),
+            (os.path.join(runs.REPO_DIR, "output", "it's", "a.py"), "output/it's/a.py"),
+            (os.path.join(runs.REPO_DIR, "output", 'say "hi"', "a.py"), 'output/say "hi"/a.py'),
+            ("output/./x/../y\\new\\a.py", "output/y/new/a.py"),
+        ]
+        self._write_base(self.BASE)
+        for given, expected in cases:
+            runs.write_env_config(given, self.base, self.out, success_code_file=given.replace("a.py", "s.py"))
+            with open(self.out, "r", encoding="utf-8") as f:
+                cfg = yaml.safe_load(f)
+            self.assertEqual(cfg["task_code_file"], expected, given)
+            self.assertEqual(cfg["success_code_file"], expected.replace("a.py", "s.py"), given)
+            self.assertEqual(cfg["num"], 3)
+
     def test_real_base_configs(self):
         for name, task in runs.TASKS.items():
             runs.write_env_config("output/x.py", task["env_config"], self.out)
             with open(self.out, "r", encoding="utf-8") as f:
-                self.assertIn('task_code_file: "output/x.py"', f.read(), name)
+                self.assertIn("task_code_file: 'output/x.py'", f.read(), name)
 
 
 class TrainingProcessTest(unittest.TestCase):
@@ -186,6 +231,46 @@ class RunInfoTest(unittest.TestCase):
         self.assertEqual(runs.saved_code_hashes(self.dir), ["aaa", "bbb"])
         self.assertEqual(runs.saved_code_hashes(os.path.join(self.dir, "missing")), [])
 
+    def test_success_hashes(self):
+        for h in ["bbb", "aaa"]:
+            open(os.path.join(self.dir, "success_code_{}.py".format(h)), "w").close()
+        open(os.path.join(self.dir, "task_code_ccc.py"), "w").close()
+        self.assertEqual(runs.saved_success_hashes(self.dir), ["aaa", "bbb"])
+        self.assertEqual(runs.saved_code_hashes(self.dir), ["ccc"])
+
+    def test_train_module_records_success_hash(self):
+        # a fake run.py: it writes the copies the env would save and a one-row log.txt
+        code = os.path.join(self.dir, "cand.py")
+        success = os.path.join(self.dir, "success.py")
+        with open(code, "wb") as f:
+            f.write(b"def compute_reward(state):\n    pass\n")
+        with open(success, "wb") as f:
+            f.write(b"def check_success(state):\n    pass\n")
+        out_dir = os.path.join(self.dir, "run")
+        env_file = os.path.join(self.dir, "env.yaml")
+
+        def fake_run(cmd, log_file):
+            for prefix, path in [("task_code_", code), ("success_code_", success)]:
+                open(os.path.join(out_dir, prefix + runs.code_hash(path) + ".py"), "w").close()
+            write_fake_log(os.path.join(out_dir, "log.txt"), ["Iteration", "Samples"], [[0, 655360]])
+            open(log_file, "w").close()
+            return 0
+
+        real = runs.run_training
+        runs.run_training = fake_run
+        try:
+            info = runs.train_module(code, "location", out_dir, env_file, os.path.join(self.dir, "train.txt"),
+                                     num_envs=4, max_samples=1, rand_seed=1, success_code_file=success)
+        finally:
+            runs.run_training = real
+
+        self.assertEqual(info["status"], runs.STATUS_FINISHED)
+        self.assertEqual(info["success_hash"], runs.code_hash(success))
+        self.assertEqual(info["saved_success_hashes"], [runs.code_hash(success)])
+        self.assertEqual(info["saved_hashes"], [runs.code_hash(code)])
+        self.assertEqual(runs.read_run_info(out_dir)["success_hash"], runs.code_hash(success))
+        with open(env_file, "r", encoding="utf-8") as f:
+            self.assertIn("success_code_file: '{}'".format(runs.rel_path(success)), f.read())
 
 class RegistryTest(unittest.TestCase):
     def test_files_exist(self):

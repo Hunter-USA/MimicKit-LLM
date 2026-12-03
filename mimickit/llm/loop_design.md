@@ -1,0 +1,101 @@
+# LLM loop design (`mimickit/llm/loop.py`, not built yet)
+
+This is the design for the reward-writing loop. The spec in sections 1–5 is the one given when `runs.py` was
+extracted. The additions in section 6 came later and take precedence where they differ.
+
+## 1. Inputs
+
+task (location | steering), model, rounds R, candidates per round K, screen_samples, final_samples, rand_seed,
+num_envs, max_cost (USD), run_name, feedback_mode (designer | oracle).
+
+## 2. Step 0 (before round 1, in both modes)
+
+1. Generate `check_success` alone from the task text with `generate.generate_success_until_pass`. It retries until
+   the check passes `exec_check`'s success-only mode (`run_success_check`):
+   - `success_load`;
+   - `success`, a `torch.bool [N]`;
+   - `success_not_always`;
+   - `batch_size`.
+2. Print the check and its sha256 hash.
+3. **The designer approves it before round 1.**
+   - If the designer rejects it, step 0 runs again.
+   - When the loop runs unattended, approval is automatic. The log and `state.json` record that the check was
+     accepted without review.
+4. Save it as `output/loop/<task>/<run_name>/success/success.py`, and record its path and hash in `state.json`.
+5. Every candidate gets this check, round 1 included:
+   - **In the prompt:** `generate_until_pass(..., success_file=...)` shows the check's source and asks for
+     `compute_reward` only.
+   - **In the exec check:** the paired mode checks the candidate's reward with this check.
+   - **In training:** each env config's `success_code_file` points to it, through
+     `runs.train_module(..., success_code_file=...)`.
+   - A candidate's own `check_success` is ignored, and a note is logged.
+   - The env prints the success file's hash at startup, and `run_info.json` records it as `success_hash` and
+     `saved_success_hashes`.
+   - A run whose hashes don't match `state.json` is treated as a failed run.
+
+Running step 0 in oracle mode too means the two modes differ only in scoring and feedback, and their
+`Llm_Succ_Frac` values stay comparable.
+
+## 3. Each round r = 1..R
+
+1. Generate K candidates with `generate_until_pass`, in parallel.
+   - The round 1 prompt is the template, plus the fixed success check, plus the task text.
+   - Later rounds also include the best-so-far module's code and its training summary (`summarize.py`), plus one
+     line comparing the previous round's candidates with the best so far, such as their final `Llm_Succ_Frac`
+     against the best so far's. That line is built in `loop.py`, not `summarize.py`.
+2. For each passing candidate, write an env config: a copy of the task's LLM env YAML, with `task_code_file`
+   pointing to the candidate and `success_code_file` to the fixed check. Then train it with `run.py` for
+   `screen_samples`. One run at a time (one GPU).
+3. Score each run from the final row of its `log.txt`, which is a deterministic test row.
+   - **Designer mode:** `Llm_Succ_Frac`, the fixed check from step 0.
+   - **Oracle mode:** the hand-written yardstick, `Loc_Succ_Rate` for Location and `Steer_Both_Ok_Rate` for
+     Steering.
+4. Replace the best so far only if the round's best beats it.
+5. Summarize the best so far's `log.txt` as text feedback for the next round, using `summarize.summarize_run` with
+   the loop's mode:
+   - the `Rew_*` terms;
+   - `Llm_Succ_Frac`;
+   - the task and style reward means;
+   - the episode length;
+   - the fall rate.
+
+   In designer mode the summary names no yardstick column; the fall rate appears under a task-neutral label.
+
+## 4. After the last round
+
+Do one full run of the best so far for `final_samples`, and append one row to a results CSV. Each loop's row
+records:
+- **the success file's hash**;
+- **the final run's `Llm_Succ_Frac`, side by side with the task's yardstick columns:**
+  - location: `Loc_Succ_Rate`, `Loc_Final_Dist`, `Loc_Fall_Rate`;
+  - steering: `Steer_Vel_Err`, `Steer_Face_Err_Deg`, `Steer_Both_Ok_Rate`, `Steer_Fall_Rate`;
+- task, run name, model, mode, rounds, candidates per round, the best module's hash, samples and total cost.
+
+## 5. State, folders and failures
+
+- **State:** the loop keeps a `state.json`, updated after every step, so it can resume after a crash or reboot.
+  It also holds the step-0 success file's path, its hash, and whether it was approved or auto-accepted.
+- **Folders:** `output/loop/<task>/<run_name>/` holds:
+  - `success/`, with the step-0 generation files and `success.py`;
+  - `round_<r>/cand_<k>/`, with the generation files, env config, training output and training stdout log;
+  - `final/`;
+  - `state.json`.
+- **Failures:** a training failure (a nonzero exit code or a crash) is recorded with the tail of the log. It
+  never stops the whole loop.
+
+## 6. Notes and decisions
+
+- **Template versions:** `output/model_compare/location_v1` was generated with the old template, from before the
+  fixed-success text. New comparisons use new run names, such as `location_v2`, and are never added to
+  `location_v1`. `compare_models`' `config.json` guard already refuses to mix templates in one run.
+- **Summary flags:** revisit the `summarize.py` flag thresholds once runs use a frozen check. In `location_v1`,
+  every run's `Llm_Succ_Frac` came from its own `check_success`, so the thresholds weren't tuned on those runs.
+- **Deferred:** until these exist, the designer's approval in step 0 is the safeguard against a check that is
+  never true where the task is done.
+  - A `success_not_never` check against success-example groups that the bank's metadata marks. It would fail only
+    when such a group exists, and warn otherwise.
+  - **Location:** stationary target-at-root rows in the bank. Only 1 of the 32 `target_at_root` rows is below
+    0.1 m/s, so a "within 0.5 m and nearly stopped" check could be false on all of them.
+  - **Steering (deferred; designer approval covers it):** set `face_dir` to the character's heading in the
+    `on_command` rows, and mark them as a success group. Until then, the designer's approval in step 0 is what
+    catches a check that is never true, which would otherwise make designer-mode selection meaningless.

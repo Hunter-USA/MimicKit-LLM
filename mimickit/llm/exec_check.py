@@ -5,6 +5,12 @@ simulator, and reports a JSON result.
 
     python mimickit/llm/exec_check.py --code_file cand.py --bank_file data/task_code/state_banks/location.pt
 
+Three modes:
+    --code_file                   a module with compute_reward and check_success (the default)
+    --success_file                a fixed check_success alone (step 0 of the LLM loop): success_load,
+                                  success, success_not_always and batch_size
+    --code_file --success_file    a candidate's compute_reward paired with the fixed check_success;
+                                  the candidate's own check_success is optional and ignored
 
 The generated code runs in a separate worker process with a timeout, so a hang or crash in it
 can't take down the caller. result["message"] is the short text meant for the LLM. It contains no
@@ -56,6 +62,7 @@ SETUP_CHECK = "setup"
 CHECK_DESCRIPTIONS = {
     "setup": "setting up the check (not caused by the code)",
     "load": "loading the module and finding compute_reward and check_success",
+    "success_load": "loading the success check and finding check_success",
     "structure": "the first call of compute_reward and the structure of its output",
     "reward": "compute_reward on the test states",
     "success": "check_success on the test states",
@@ -66,6 +73,9 @@ CHECK_DESCRIPTIONS = {
     "timeout": "finishing within the time limit",
     "crash": "the process running the code exited without a result",
 }
+
+# with a fixed success check, the module only has to provide compute_reward
+PAIRED_DESCRIPTIONS = dict(CHECK_DESCRIPTIONS, load="loading the module and finding compute_reward")
 
 
 GROUP_DESCRIPTIONS = {
@@ -83,36 +93,52 @@ GROUP_DESCRIPTIONS = {
 #####################################################################
 
 
-def run_exec_check(code_file, bank_file, timeout=DEFAULT_TIMEOUT, device=None):
+def run_exec_check(code_file, bank_file, timeout=DEFAULT_TIMEOUT, device=None, success_file=None):
     """
     Runs the check in a worker process and returns the result dict.
     result["ok"] is True if every check passed.
+    With success_file, check_success comes from that fixed file, and the module's own is ignored.
+    With success_file and no code_file, only the success check is tested (run_success_check).
     """
+    if (code_file is None and success_file is None):
+        raise ValueError("run_exec_check needs a code_file, a success_file, or both")
+
     start_time = time.time()
-    code_file = os.path.abspath(code_file)
+    code_file = os.path.abspath(code_file) if (code_file is not None) else None
+    success_file = os.path.abspath(success_file) if (success_file is not None) else None
     bank_file = os.path.abspath(bank_file)
-    scrub = _make_scrubber([code_file, bank_file])
+    files = [f for f in (code_file, success_file) if (f is not None)]
+    scrub = _make_scrubber(files + [bank_file])
 
     result = None
-    for path, name in [(code_file, "code file"), (bank_file, "state bank")]:
-        if (not os.path.isfile(path)):
+    for path, name in [(code_file, "code file"), (success_file, "success file"), (bank_file, "state bank")]:
+        if (path is not None and not os.path.isfile(path)):
             result = _fail_result(SETUP_CHECK, "FileNotFoundError", "{} not found: {}".format(name, path), scrub=scrub)
 
     if (result is None):
-        result = _run_worker(code_file, bank_file, timeout, device, scrub)
+        result = _run_worker(code_file, bank_file, timeout, device, scrub, success_file)
 
     result["code_file"] = code_file
+    result["success_file"] = success_file
     result["bank_file"] = bank_file
     result["seconds"] = round(time.time() - start_time, 2)
     return result
 
 
-def _run_worker(code_file, bank_file, timeout, device, scrub):
+def run_success_check(success_file, bank_file, timeout=DEFAULT_TIMEOUT, device=None):
+    # a fixed check_success alone: success_load, success, success_not_always and batch_size
+    return run_exec_check(None, bank_file, timeout=timeout, device=device, success_file=success_file)
+
+
+def _run_worker(code_file, bank_file, timeout, device, scrub, success_file=None):
     fd, out_json = tempfile.mkstemp(prefix="exec_check_", suffix=".json")
     os.close(fd)
 
-    cmd = [sys.executable, os.path.abspath(__file__), "--worker",
-           "--code_file", code_file, "--bank_file", bank_file, "--out_json", out_json]
+    cmd = [sys.executable, os.path.abspath(__file__), "--worker", "--bank_file", bank_file, "--out_json", out_json]
+    if (code_file is not None):
+        cmd += ["--code_file", code_file]
+    if (success_file is not None):
+        cmd += ["--success_file", success_file]
     if (device is not None):
         cmd += ["--device", device]
 
@@ -162,27 +188,34 @@ class CheckFailed(Exception):
         return
 
 
-def run_worker(code_file, bank_file, device, out_json):
+def run_worker(code_file, bank_file, device, out_json, success_file=None):
     stats = dict()
     meta = dict()
-    scrub = _make_scrubber([code_file, bank_file])
+    files = [f for f in (code_file, success_file) if (f is not None)]
+    scrub = _make_scrubber(files + [bank_file])
+    paired = (code_file is not None and success_file is not None)
+    descriptions = PAIRED_DESCRIPTIONS if paired else CHECK_DESCRIPTIONS
 
 
     try:
-        result = _run_checks(code_file, bank_file, device, stats, meta, scrub)
+        if (code_file is None):
+            result = _run_success_checks(success_file, bank_file, device, stats, meta)
+        else:
+            result = _run_checks(code_file, bank_file, device, stats, meta, scrub, success_file)
     except CheckFailed as e:
-        result = _fail_result(e.check, None, str(e), failing_groups=e.failing_groups, scrub=scrub)
+        result = _fail_result(e.check, None, str(e), failing_groups=e.failing_groups, scrub=scrub,
+                              descriptions=descriptions)
     except BaseException as e:
         # failures inside the module, or GeneratedTask's own validation errors
         check = meta.get("check", SETUP_CHECK)
         failing_groups = meta.get("failing_groups")
         result = _fail_result(check, type(e).__name__, _exc_text(e),
-                              traceback_lines=_code_traceback(e, code_file, scrub),
-                              failing_groups=failing_groups, scrub=scrub)
+                              traceback_lines=_code_traceback(e, files, scrub),
+                              failing_groups=failing_groups, scrub=scrub, descriptions=descriptions)
 
 
     result["stats"] = stats
-    for key in ["device", "code_hash", "num_states"]:
+    for key in ["device", "code_hash", "success_hash", "num_states"]:
         if (key in meta):
             result[key] = meta[key]
 
@@ -192,12 +225,9 @@ def run_worker(code_file, bank_file, device, out_json):
     return
 
 
-def _run_checks(code_file, bank_file, device, stats, meta, scrub):
-    meta["check"] = SETUP_CHECK
-
-
+def _load_bank(bank_file, device, meta):
+    # returns (groups, num_states, build_state); build_state(ids=None) assembles the task state
     import torch
-    import util.generated_task as generated_task
     import util.task_state as task_state
 
 
@@ -222,14 +252,59 @@ def _run_checks(code_file, bank_file, device, stats, meta, scrub):
 
 
     build_state()
+    return groups, num_states, build_state
 
 
-    with open(code_file, "rb") as f:
-        meta["code_hash"] = hashlib.sha256(f.read()).hexdigest()[:HASH_LEN]
+def _file_hash(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()[:HASH_LEN]
+
+
+def _run_success_checks(success_file, bank_file, device, stats, meta):
+    # a fixed check_success alone, before any candidate uses it
+    meta["check"] = SETUP_CHECK
+    import util.generated_task as generated_task
+    groups, num_states, build_state = _load_bank(bank_file, device, meta)
+    meta["success_hash"] = _file_hash(success_file)
+
+
+    meta["check"] = "success_load"
+    check = generated_task.SuccessCheck(success_file)
+
+
+    meta["check"] = "success"
+    success_cpu = _check_success(check.check, build_state, groups, stats, meta)
+
+
+    meta["check"] = "success_not_always"
+    _check_not_always(success_cpu, num_states)
+
+
+    meta["check"] = "batch_size"
+    for batch_ids in _batch_rows(groups, num_states):
+        _check_success_batch(check.check(build_state(batch_ids)), batch_ids, success_cpu)
+
+
+    return {"ok": True, "check": None, "error_type": None, "message": None,
+            "traceback": [], "failing_groups": None}
+
+
+def _run_checks(code_file, bank_file, device, stats, meta, scrub, success_file=None):
+    meta["check"] = SETUP_CHECK
+    import util.generated_task as generated_task
+    groups, num_states, build_state = _load_bank(bank_file, device, meta)
+
+
+    meta["code_hash"] = _file_hash(code_file)
+    if (success_file is not None):
+        # the fixed check passed its own check in step 0, so a failure to load it here is a setup
+        # problem, never the candidate's
+        meta["success_hash"] = _file_hash(success_file)
+        generated_task.SuccessCheck(success_file)
 
 
     meta["check"] = "load"
-    gen = generated_task.GeneratedTask(code_file)
+    gen = generated_task.GeneratedTask(code_file, success_path=success_file)
 
 
     meta["check"] = "structure"
@@ -251,17 +326,7 @@ def _run_checks(code_file, bank_file, device, stats, meta, scrub):
 
 
     meta["check"] = "success"
-    try:
-        success = gen.check_success(build_state())
-    except BaseException:
-        meta["failing_groups"] = _find_failing_groups(lambda ids: gen.check_success(build_state(ids)), groups)
-        raise
-
-
-    success_cpu = success.detach().cpu()
-    stats["success_frac"] = round(success_cpu.float().mean().item(), 4)
-    stats["success_frac_by_group"] = {name: round(success_cpu[start:end].float().mean().item(), 4)
-                                      for name, (start, end) in groups.items()}
+    success_cpu = _check_success(gen.check_success, build_state, groups, stats, meta)
 
 
     meta["check"] = "term_varies"
@@ -279,9 +344,7 @@ def _run_checks(code_file, bank_file, device, stats, meta, scrub):
 
 
     meta["check"] = "success_not_always"
-    if (bool(success_cpu.all())):
-        raise CheckFailed("success_not_always", "check_success is true in all {} test states, including ones "
-                          "where the task is clearly not done.".format(num_states))
+    _check_not_always(success_cpu, num_states)
 
 
     meta["check"] = "batch_size"
@@ -291,6 +354,29 @@ def _run_checks(code_file, bank_file, device, stats, meta, scrub):
 
     return {"ok": True, "check": None, "error_type": None, "message": None,
             "traceback": [], "failing_groups": None}
+
+
+def _check_success(success_fn, build_state, groups, stats, meta):
+    # runs check_success on the whole bank and records the success fractions; returns it on the CPU
+    try:
+        success = success_fn(build_state())
+    except BaseException:
+        meta["failing_groups"] = _find_failing_groups(lambda ids: success_fn(build_state(ids)), groups)
+        raise
+
+
+    success_cpu = success.detach().cpu()
+    stats["success_frac"] = round(success_cpu.float().mean().item(), 4)
+    stats["success_frac_by_group"] = {name: round(success_cpu[start:end].float().mean().item(), 4)
+                                      for name, (start, end) in groups.items()}
+    return success_cpu
+
+
+def _check_not_always(success_cpu, num_states):
+    if (bool(success_cpu.all())):
+        raise CheckFailed("success_not_always", "check_success is true in all {} test states, including ones "
+                          "where the task is clearly not done.".format(num_states))
+    return
 
 
 def _check_batch(gen, build_state, ids, total_cpu, terms_cpu, success_cpu):
@@ -309,6 +395,12 @@ def _check_batch(gen, build_state, ids, total_cpu, terms_cpu, success_cpu):
                               "hardcoded batch size, .squeeze(), or statistics over the batch (mean, max).".format(n, label, err))
 
 
+    _check_success_batch(success, ids, success_cpu)
+    return
+
+
+def _check_success_batch(success, ids, success_cpu):
+    n = "{} state{}".format(len(ids), "" if (len(ids) == 1) else "s")
     if (not bool((success.detach().cpu() == success_cpu[ids]).all())):
         raise CheckFailed("batch_size", "With a batch of {}, check_success differs from the same states "
                           "in the full batch. Each state's result must depend only on that state.".format(n))
@@ -367,14 +459,16 @@ def _summarize(x):
 
 
 def _fail_result(check, error_type, error_msg, traceback_lines=None, failing_groups=None,
-                 traceback_title="Traceback (generated code only, most recent call last):", scrub=None):
+                 traceback_title="Traceback (generated code only, most recent call last):", scrub=None,
+                 descriptions=None):
     scrub = scrub if (scrub is not None) else (lambda s: s)
+    descriptions = CHECK_DESCRIPTIONS if (descriptions is None) else descriptions
     error_msg = scrub(error_msg)
     if (len(error_msg) > MAX_ERROR_CHARS):
         error_msg = error_msg[:MAX_ERROR_CHARS] + " ..."
     traceback_lines = traceback_lines or []
 
-    lines = ["Execution check failed at '{}': {}.".format(check, CHECK_DESCRIPTIONS.get(check, check))]
+    lines = ["Execution check failed at '{}': {}.".format(check, descriptions.get(check, check))]
     lines.append("{}: {}".format(error_type, error_msg) if (error_type is not None) else error_msg)
 
     if (failing_groups):
@@ -402,18 +496,20 @@ def _exc_text(e):
     return text if (text != "") else repr(e)
 
 
-def _code_traceback(e, code_file, scrub):
-    code_file = os.path.normcase(os.path.abspath(code_file))
+def _code_traceback(e, code_files, scrub):
+    # frames from the generated files only (the module and, if given, the fixed success check)
+    code_files = {os.path.normcase(os.path.abspath(f)) for f in code_files}
 
 
     if (isinstance(e, SyntaxError) and e.text is not None):
-        return ['File "{}", line {}'.format(os.path.basename(code_file), e.lineno), "    " + e.text.strip()]
+        name = os.path.basename(e.filename) if (e.filename) else "<code>"
+        return ['File "{}", line {}'.format(name, e.lineno), "    " + e.text.strip()]
 
 
     lines = []
     for frame in traceback.extract_tb(e.__traceback__):
-        if (os.path.normcase(os.path.abspath(frame.filename)) == code_file):
-            lines.append(('File "{}", line {}, in {}'.format(os.path.basename(code_file), frame.lineno, frame.name),
+        if (os.path.normcase(os.path.abspath(frame.filename)) in code_files):
+            lines.append(('File "{}", line {}, in {}'.format(os.path.basename(frame.filename), frame.lineno, frame.name),
                           "    " + (frame.line or "").strip()))
 
 
@@ -450,19 +546,24 @@ def _make_scrubber(paths):
 
 def main(argv):
     parser = argparse.ArgumentParser(description="Run an LLM-generated task module on a state bank.")
-    parser.add_argument("--code_file", required=True)
+    parser.add_argument("--code_file", default=None, help="a module with compute_reward (and check_success)")
+    parser.add_argument("--success_file", default=None,
+                        help="a fixed check_success, used in place of the module's own; alone, it is checked by itself")
     parser.add_argument("--bank_file", required=True)
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     parser.add_argument("--device", default=None, help="default: cuda:0 if available, else cpu")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--out_json", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv[1:])
+    if (args.code_file is None and args.success_file is None):
+        parser.error("give --code_file, --success_file, or both")
 
     if (args.worker):
-        run_worker(args.code_file, args.bank_file, args.device, args.out_json)
+        run_worker(args.code_file, args.bank_file, args.device, args.out_json, success_file=args.success_file)
         return EXIT_PASS
 
-    result = run_exec_check(args.code_file, args.bank_file, timeout=args.timeout, device=args.device)
+    result = run_exec_check(args.code_file, args.bank_file, timeout=args.timeout, device=args.device,
+                            success_file=args.success_file)
     print(json.dumps(result, indent=2))
 
     if (result["ok"]):

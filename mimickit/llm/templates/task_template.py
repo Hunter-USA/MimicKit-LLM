@@ -1,10 +1,14 @@
 """
 Template for an LLM-generated MimicKit task module.
 
-A task module defines exactly two functions, always with these names:
+A task module defines two functions, always with these names:
 
     compute_reward(state)   -> (total, terms)       total [N], terms {name: [N]}
     check_success(state)    -> success              bool  [N]
+
+If the task gives you a fixed success check, write only compute_reward: the
+fixed check_success is used in its place, and a check_success in your module
+is ignored.
 
 State
 -----
