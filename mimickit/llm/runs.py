@@ -39,6 +39,7 @@ TASKS = {
         "yardstick": ["Loc_Succ_Rate", "Loc_Final_Dist", "Loc_Fall_Rate"],
         "llm_succ_col": LLM_SUCC_COL,
         "oracle_col": "Loc_Succ_Rate",
+        "fall_col": "Loc_Fall_Rate", # the only yardstick column designer-mode feedback may show
         "ref_run_dir": "output/llm_ref/location/seed1",
     },
     "steering": {
@@ -49,6 +50,7 @@ TASKS = {
         "yardstick": ["Steer_Vel_Err", "Steer_Face_Err_Deg", "Steer_Both_Ok_Rate", "Steer_Fall_Rate"],
         "llm_succ_col": LLM_SUCC_COL,
         "oracle_col": "Steer_Both_Ok_Rate",
+        "fall_col": "Steer_Fall_Rate",
         "ref_run_dir": "output/llm_ref/steering/seed1",
     },
 }
