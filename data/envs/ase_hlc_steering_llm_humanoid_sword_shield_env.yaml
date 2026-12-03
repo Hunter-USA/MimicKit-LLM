@@ -27,7 +27,7 @@ tar_speed_max: 1.7
 tar_change_time_min: 4.0
 tar_change_time_max: 7.0
 
-task_code_file: "mimickit/llm/templates/task_template.py"
+task_code_file: "mimickit/llm/templates/references/steering_reference.py" # the loop overwrites this
 llm_debug_compare: False # log the max difference from MimicKit's steering reward
 
 motion_file: "data/datasets/dataset_humanoid_sword_shield_locomotion.yaml"
