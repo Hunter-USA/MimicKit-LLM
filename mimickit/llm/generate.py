@@ -1,12 +1,13 @@
 """
-Writes a task module with Claude and retries until it passes the execution check.
+Writes a task module with an LLM (Claude or GPT) and retries until it passes the execution check.
 
     import llm.generate as generate
-    client = generate.make_client()
+    client = generate.make_client("claude-sonnet-5-5")
     record = generate.generate_until_pass(client, "claude-sonnet-5-5", task_text, bank_file, out_dir)
 
-The client uses the standard Anthropic credentials: ANTHROPIC_API_KEY if set, otherwise the
-`ant auth login` profile. Nothing here reads, prints or saves a credential.
+The API calls are in providers.py, which uses each SDK's standard credentials: for Anthropic,
+ANTHROPIC_API_KEY if set, otherwise the `ant auth login` profile; for OpenAI, OPENAI_API_KEY.
+Nothing here reads, prints or saves a credential.
 """
 
 import hashlib
@@ -21,22 +22,17 @@ if (MIMICKIT_DIR not in sys.path):
     sys.path.insert(0, MIMICKIT_DIR)
 
 import llm.exec_check as exec_check
+import llm.providers as providers
 
 TEMPLATE_FILE = os.path.join(MIMICKIT_DIR, "llm", "templates", "task_template.py")
 
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_EFFORT = "high"
 MAX_TOKENS = 32000
-CLIENT_MAX_RETRIES = 4
 HASH_LEN = 12
 
-# USD per million tokens, Claude API, prompts under 100K tokens
-PRICES = {
-    "claude-haiku-5-5": {"input": 0.10, "output": 0.50},
-    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00},
-}
-CACHE_WRITE_MULT = 1.25
-CACHE_READ_MULT = 0.1
+PRICES = providers.PRICES
+calc_cost = providers.calc_cost
 
 STATUS_PASSED = "passed"
 STATUS_FAILED = "failed"
@@ -66,9 +62,8 @@ TRUNCATED_MESSAGE = ("Your reply was cut off before the module was complete. Rep
 CODE_BLOCK_RE = re.compile(r"```[ \t]*(?:python|py)?[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
-def make_client():
-    import anthropic
-    return anthropic.Anthropic(max_retries=CLIENT_MAX_RETRIES)
+def make_client(model):
+    return providers.make_client(providers.provider_of(model))
 
 def read_template():
     with open(TEMPLATE_FILE, "r", encoding="utf-8") as f:
@@ -91,16 +86,6 @@ def extract_code(text):
     code = full[-1] if (len(full) > 0) else blocks[-1]
     return code.strip() + "\n"
 
-def calc_cost(model, usage):
-    price = PRICES.get(model)
-    if (price is None):
-        return None
-    cost = (usage["input_tokens"] * price["input"]
-            + usage["cache_creation_input_tokens"] * price["input"] * CACHE_WRITE_MULT
-            + usage["cache_read_input_tokens"] * price["input"] * CACHE_READ_MULT
-            + usage["output_tokens"] * price["output"]) / 1e6
-    return cost
-
 def generate_until_pass(client, model, task_text, bank_file, out_dir,
                         max_attempts=DEFAULT_MAX_ATTEMPTS, effort=DEFAULT_EFFORT, check_timeout=None):
     """
@@ -108,12 +93,11 @@ def generate_until_pass(client, model, task_text, bank_file, out_dir,
     details. Writes attempt_K.py, attempt_K_check.json and transcript.json to out_dir.
     Authentication, permission and bad-request errors are raised, since they affect every sample.
     """
-    import anthropic
-
     os.makedirs(out_dir, exist_ok=True)
     check_timeout = exec_check.DEFAULT_TIMEOUT if (check_timeout is None) else check_timeout
 
-    messages = [{"role": "user", "content": build_first_message(task_text)}]
+    chat = providers.start_chat(client, model, SYSTEM_PROMPT, effort, MAX_TOKENS)
+    user_text = build_first_message(task_text)
     attempts = []
     status = STATUS_FAILED
     final_code_file = None
@@ -124,44 +108,33 @@ def generate_until_pass(client, model, task_text, bank_file, out_dir,
     for k in range(1, max_attempts + 1):
         api_start = time.time()
         try:
-            with client.messages.stream(model=model, max_tokens=MAX_TOKENS, system=SYSTEM_PROMPT,
-                                        messages=messages, thinking={"type": "adaptive"},
-                                        output_config={"effort": effort}) as stream:
-                response = stream.get_final_message()
-        except (anthropic.RateLimitError, anthropic.InternalServerError, anthropic.APIConnectionError) as e:
+            reply = chat.send(user_text)
+        except providers.TransientAPIError as e:
             status = STATUS_API_ERROR
-            error = "{}: {}".format(type(e).__name__, str(e)[:300])
+            error = str(e)
             break
-        except anthropic.APIStatusError as e:
-            if (e.status_code >= 500):
-                status = STATUS_API_ERROR
-                error = "{}: {}".format(type(e).__name__, str(e)[:300])
-                break
-            raise
         api_seconds = time.time() - api_start
 
-        usage = _usage_dict(response.usage)
-        text = "".join(b.text for b in response.content if (b.type == "text"))
-        attempt = {"attempt": k, "stop_reason": response.stop_reason, "usage": usage,
+        usage = reply.usage
+        attempt = {"attempt": k, "stop_reason": reply.stop_reason, "usage": usage,
                    "cost": calc_cost(model, usage), "api_seconds": round(api_seconds, 2),
                    "check_seconds": 0.0, "ok": False, "check": None, "message": None,
                    "code_file": None, "code_hash": None}
-        # the blocks go back unchanged, thinking blocks included
-        messages.append({"role": "assistant", "content": response.content})
 
-        if (response.stop_reason == "refusal"):
+        if (reply.stop == providers.STOP_REFUSAL):
             attempt["check"] = "refusal"
             attempts.append(attempt)
             status = STATUS_REFUSED
             break
 
-        code = extract_code(text)
+        code = extract_code(reply.text)
         if (code is None):
-            feedback = TRUNCATED_MESSAGE if (response.stop_reason == "max_tokens") else NO_CODE_MESSAGE
-            attempt["check"] = "truncated" if (response.stop_reason == "max_tokens") else "format"
+            truncated = (reply.stop == providers.STOP_TRUNCATED)
+            feedback = TRUNCATED_MESSAGE if truncated else NO_CODE_MESSAGE
+            attempt["check"] = "truncated" if truncated else "format"
             attempt["message"] = feedback
             attempts.append(attempt)
-            messages.append({"role": "user", "content": feedback})
+            user_text = feedback
             continue
 
         code_file = os.path.join(out_dir, "attempt_{}.py".format(k))
@@ -185,11 +158,11 @@ def generate_until_pass(client, model, task_text, bank_file, out_dir,
             final_hash = code_hash
             break
 
-        messages.append({"role": "user", "content": result["message"] + "\n\n" + FIX_REQUEST})
+        user_text = result["message"] + "\n\n" + FIX_REQUEST
 
     with open(os.path.join(out_dir, "transcript.json"), "w", encoding="utf-8") as f:
-        json.dump({"model": model, "effort": effort, "system": SYSTEM_PROMPT,
-                   "messages": [_message_dict(m) for m in messages]}, f, indent=2)
+        json.dump({"model": model, "provider": chat.provider, "effort": effort, "system": SYSTEM_PROMPT,
+                   "messages": chat.transcript()}, f, indent=2)
 
     costs = [a["cost"] for a in attempts if (a["cost"] is not None)]
     record = {
@@ -207,13 +180,4 @@ def generate_until_pass(client, model, task_text, bank_file, out_dir,
     }
     return record
 
-_USAGE_KEYS = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
-
-def _usage_dict(usage):
-    return {key: int(getattr(usage, key, 0) or 0) for key in _USAGE_KEYS}
-
-def _message_dict(message):
-    content = message["content"]
-    if (not isinstance(content, str)):
-        content = [(b.to_dict() if hasattr(b, "to_dict") else b) for b in content]
-    return {"role": message["role"], "content": content}
+_USAGE_KEYS = providers.USAGE_KEYS

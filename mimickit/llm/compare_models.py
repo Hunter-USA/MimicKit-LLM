@@ -26,10 +26,11 @@ if (MIMICKIT_DIR not in sys.path):
     sys.path.insert(0, MIMICKIT_DIR)
 
 import llm.generate as generate
+import llm.providers as providers
 import llm.runs as run_lib
 
 OUT_ROOT = os.path.join(REPO_DIR, "output", "model_compare")
-DEFAULT_MODELS = "claude-haiku-5-5,claude-sonnet-5-5"
+DEFAULT_MODELS = "claude-haiku-5-5,claude-sonnet-5-5,gpt-6-luna,gpt-6.2-sol"
 
 TASK_NAME = "location"
 TASK = run_lib.get_task(TASK_NAME)
@@ -89,21 +90,20 @@ def stage_generate(args):
     state = {"spent": sum((r["cost"] or 0.0) for r in rows)}
     lock = threading.Lock()
 
-    with open(os.path.join(args.run_dir, "config.json"), "w", encoding="utf-8") as f:
-        json.dump({"date": datetime.datetime.now().isoformat(timespec="seconds"),
-                   "models": args.models, "samples": args.samples, "max_attempts": args.max_attempts,
-                   "effort": args.effort, "task_file": _rel(args.task_file), "task_text": task_text,
-                   "bank_file": _rel(args.bank_file), "template_file": _rel(generate.TEMPLATE_FILE),
-                   "system_prompt": generate.SYSTEM_PROMPT, "max_tokens": generate.MAX_TOKENS,
-                   "anthropic_version": _sdk_version()}, f, indent=2)
+    _update_config(args, task_text)
 
-    # interleaved, so a cost cap cuts both models evenly
+    # interleaved, so a cost cap cuts all models evenly
     jobs = [(s, m) for s in range(args.samples) for m in args.models if ((m, s) not in done)]
     print("{} samples to run, {} already done, ${:.3f} spent so far".format(len(jobs), len(done), state["spent"]))
     if (len(jobs) == 0):
         return
 
-    client = generate.make_client()
+    # one client per provider, made up front so a missing credential stops the run before any sample
+    clients = dict()
+    for model in args.models:
+        provider = providers.provider_of(model)
+        if (provider not in clients):
+            clients[provider] = providers.make_client(provider)
 
     def run_job(sample, model):
         with lock:
@@ -111,6 +111,7 @@ def stage_generate(args):
                 return None
 
         out_dir = os.path.join(args.run_dir, model, "s{:02d}".format(sample))
+        client = clients[providers.provider_of(model)]
         rec = generate.generate_until_pass(client, model, task_text, args.bank_file, out_dir,
                                            max_attempts=args.max_attempts, effort=args.effort)
         rec["sample"] = sample
@@ -142,6 +143,46 @@ def stage_generate(args):
 
     if (state["spent"] >= args.max_cost):
         print("Stopped at the cost cap: ${:.3f} >= ${:.2f}".format(state["spent"], args.max_cost))
+    return
+
+# the settings every model in a run must share; a run that changes one needs a new --run_name
+SHARED_KEYS = ["task_file", "task_text", "bank_file", "template_file", "system_prompt", "max_tokens"]
+
+def _update_config(args, task_text):
+    """
+    config.json keeps the shared settings once, the union of the models, and one entry per generate
+    invocation, so adding models to a run doesn't lose the record of the earlier ones.
+    """
+    path = os.path.join(args.run_dir, "config.json")
+    shared = {"task_file": _rel(args.task_file), "task_text": task_text, "bank_file": _rel(args.bank_file),
+              "template_file": _rel(generate.TEMPLATE_FILE), "system_prompt": generate.SYSTEM_PROMPT,
+              "max_tokens": generate.MAX_TOKENS}
+    versions = providers.sdk_versions()
+    invocation = {"date": datetime.datetime.now().isoformat(timespec="seconds"), "models": args.models,
+                  "samples": args.samples, "max_attempts": args.max_attempts, "effort": args.effort,
+                  "anthropic_version": versions["anthropic"], "openai_version": versions["openai"]}
+
+    old = _load_json(path)
+    if (old is None):
+        config = dict(shared, models=list(args.models), invocations=[])
+    else:
+        changed = [k for k in SHARED_KEYS if (k in old and old[k] != shared[k])]
+        if (len(changed) > 0):
+            raise ValueError("{} differs from this run's config.json in: {}. Use a new --run_name.".format(
+                args.run_name, ", ".join(changed)))
+        config = dict(old)
+        if ("invocations" not in config):
+            # written before invocations existed: its top-level fields are the first invocation
+            first = {k: config.pop(k) for k in ["date", "samples", "max_attempts", "effort", "anthropic_version"]
+                     if (k in config)}
+            first["models"] = list(config.get("models", []))
+            config["invocations"] = [first]
+        config.update(shared)
+        config["models"] = list(config.get("models", [])) + [m for m in args.models if (m not in config.get("models", []))]
+
+    config["invocations"].append(invocation)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
     return
 
 
@@ -375,13 +416,6 @@ def _load_json(path):
         return json.load(f)
 
 _rel = run_lib.rel_path
-
-def _sdk_version():
-    try:
-        import anthropic
-        return anthropic.__version__
-    except ImportError:
-        return None
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
