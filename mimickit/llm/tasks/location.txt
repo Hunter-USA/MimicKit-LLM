@@ -1,0 +1,9 @@
+Task: Location
+
+The character must walk to a target location on the ground and stay there.
+state["tar_pos"] is the target; only its x and y matter. The character should
+move toward the target at about state["tar_speed"] (1 m/s) while facing it, and
+stay at the target once it gets there. A new target is placed at random, up to
+10 m away, every 5 to 10 s.
+
+check_success: the root is within 0.5 m of the target, horizontally.
