@@ -16,12 +16,9 @@ import concurrent.futures
 import datetime
 import json
 import os
-import re
 import statistics
-import subprocess
 import sys
 import threading
-import time
 
 MIMICKIT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_DIR = os.path.dirname(MIMICKIT_DIR)
@@ -29,15 +26,16 @@ if (MIMICKIT_DIR not in sys.path):
     sys.path.insert(0, MIMICKIT_DIR)
 
 import llm.generate as generate
+import llm.runs as run_lib
 
 OUT_ROOT = os.path.join(REPO_DIR, "output", "model_compare")
 DEFAULT_MODELS = "claude-haiku-5-5,claude-sonnet-5-5"
-DEFAULT_TASK_FILE = os.path.join(MIMICKIT_DIR, "llm", "tasks", "location.txt")
-DEFAULT_BANK_FILE = os.path.join(REPO_DIR, "data", "task_code", "state_banks", "location.pt")
 
-ENV_CONFIG = "data/envs/ase_hlc_location_llm_humanoid_sword_shield_env.yaml"
-ARG_FILE = "args/ase_hlc_location_llm_humanoid_sword_shield_args.txt"
-REF_RUN_DIR = os.path.join(REPO_DIR, "output", "llm_ref", "location", "seed1")
+TASK_NAME = "location"
+TASK = run_lib.get_task(TASK_NAME)
+DEFAULT_TASK_FILE = run_lib.abs_path(TASK["task_file"])
+DEFAULT_BANK_FILE = run_lib.abs_path(TASK["bank_file"])
+REF_RUN_DIR = run_lib.abs_path(TASK["ref_run_dir"])
 
 RESULTS_FILE = "results.jsonl"
 RUNS_FILE = "runs.json"
@@ -166,32 +164,27 @@ def stage_train(args):
             raise ValueError("{} s{:02d} has no passing module".format(model, sample))
 
         name = "{}_s{:02d}".format(model, sample)
-        if (runs.get(name, {}).get("returncode") == 0 and not args.force):
+        out_dir = os.path.join(train_dir, name)
+        # runs.json decides for runs from before run_info.json existed
+        finished = runs.get(name, {}).get("returncode") == 0 or run_lib.is_run_finished(out_dir)
+        if (finished and not args.force):
             print("{}: already trained, skipping".format(name))
             continue
 
-        out_dir = os.path.join(train_dir, name)
         env_file = os.path.join(train_dir, "configs", name + "_env.yaml")
-        _write_env_config(row["final_code_file"], env_file)
-
-        cmd = [sys.executable, "mimickit/run.py", "--mode", "train", "--arg_file", ARG_FILE,
-               "--env_config", _rel(env_file), "--num_envs", str(args.num_envs), "--visualize", "false",
-               "--max_samples", str(args.max_samples), "--logger", "tb", "--out_dir", _rel(out_dir),
-               "--rand_seed", str(args.rand_seed), "--save_int_models", "true"]
         log_file = os.path.join(train_dir, "logs", name + ".txt")
         print("{}: training {} ({})".format(name, row["final_code_file"], row["final_hash"]), flush=True)
 
-        start = time.time()
-        with open(log_file, "w", encoding="utf-8") as f:
-            proc = subprocess.run(cmd, cwd=REPO_DIR, stdout=f, stderr=subprocess.STDOUT,
-                                  stdin=subprocess.DEVNULL)
+        info = run_lib.train_module(row["final_code_file"], TASK_NAME, out_dir, env_file, log_file,
+                                    num_envs=args.num_envs, max_samples=args.max_samples,
+                                    rand_seed=args.rand_seed, save_int_models=True)
 
         runs[name] = {"model": model, "sample": sample, "code_file": row["final_code_file"],
                       "code_hash": row["final_hash"], "out_dir": _rel(out_dir), "log_file": _rel(log_file),
-                      "returncode": proc.returncode, "hours": round((time.time() - start) / 3600.0, 3)}
+                      "returncode": info["returncode"], "hours": info["hours"]}
         with open(os.path.join(train_dir, RUNS_FILE), "w", encoding="utf-8") as f:
             json.dump(runs, f, indent=2)
-        print("{}: exit code {} after {:.2f} h".format(name, proc.returncode, runs[name]["hours"]), flush=True)
+        print("{}: exit code {} after {:.2f} h".format(name, info["returncode"], runs[name]["hours"]), flush=True)
     return
 
 def _default_picks(rows, models):
@@ -208,17 +201,6 @@ def _parse_picks(items):
         model, samples = item.rsplit(":", 1)
         picks += [(model, int(s)) for s in samples.split(",") if s.strip() != ""]
     return picks
-
-def _write_env_config(code_file, env_file):
-    with open(os.path.join(REPO_DIR, ENV_CONFIG), "r", encoding="utf-8") as f:
-        text = f.read()
-    line = 'task_code_file: "{}"'.format(code_file.replace("\\", "/"))
-    text, n = re.subn(r"^task_code_file:.*$", line, text, flags=re.MULTILINE)
-    if (n != 1):
-        raise ValueError("expected one task_code_file line in {}, found {}".format(ENV_CONFIG, n))
-    with open(env_file, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    return
 
 def _load_runs(train_dir):
     path = os.path.join(train_dir, RUNS_FILE)
@@ -307,7 +289,7 @@ def _summary_lines(args, rows, models, runs):
 
 def _train_cells(out_dir, run, code_hash):
     n_cols = len(LOG_ITERS) + 6
-    log_rows = _read_log(os.path.join(out_dir, "log.txt"))
+    log_rows = run_lib.read_log(os.path.join(out_dir, run_lib.LOG_FILE))
     if (len(log_rows) == 0):
         status = "no log" if (run is None or run.get("returncode") == 0) else "exit {}".format(run["returncode"])
         return [status] + ["-"] * (n_cols - 1)
@@ -316,13 +298,12 @@ def _train_cells(out_dir, run, code_hash):
         return fmt.format(float(row[key])) if (row is not None and key in row) else "-"
 
     by_iter = {int(r["Iteration"]): r for r in log_rows}
-    final = log_rows[-1]
+    final = run_lib.final_row(log_rows)
     cells = [val(by_iter.get(i), "Loc_Succ_Rate") for i in LOG_ITERS]
     cells += [val(final, "Loc_Succ_Rate"), val(final, "Loc_Fall_Rate"), val(final, "Loc_Final_Dist"),
               "{:.1f}M".format(float(final["Samples"]) / 1e6), val(final, "Wall_Time", "{:.2f}")]
 
-    saved = sorted(f[len("task_code_"):-len(".py")] for f in os.listdir(out_dir)
-                   if (f.startswith("task_code_") and f.endswith(".py")))
+    saved = run_lib.saved_code_hashes(out_dir)
     if (code_hash is None):
         cells.append(", ".join(saved) if saved else "-")
     else:
@@ -330,16 +311,6 @@ def _train_cells(out_dir, run, code_hash):
     if (run is not None and run.get("returncode") not in (0, None)):
         cells[-1] += " (exit {})".format(run["returncode"])
     return cells
-
-def _read_log(path):
-    if (not os.path.isfile(path)):
-        return []
-    with open(path, "r", encoding="utf-8") as f:
-        lines = [l for l in f.read().splitlines() if l.strip() != ""]
-    if (len(lines) < 2):
-        return []
-    header = lines[0].split()
-    return [dict(zip(header, l.split())) for l in lines[1:]]
 
 def _review_lines(args, rows, models, runs):
     trained = {(run["model"], run["sample"]) for run in runs.values()}
@@ -403,10 +374,7 @@ def _load_json(path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
-def _rel(path):
-    if (path is None):
-        return None
-    return os.path.relpath(os.path.abspath(path), REPO_DIR).replace("\\", "/")
+_rel = run_lib.rel_path
 
 def _sdk_version():
     try:
