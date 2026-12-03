@@ -1,0 +1,12 @@
+Task: Steering
+
+The character must walk in a commanded direction at a commanded speed while
+facing a commanded way. state["tar_dir"] is the direction to move in and
+state["face_dir"] is the direction to face; both are unit vectors in the x-y
+plane. The character should move along tar_dir at about state["tar_speed"]
+(1.4 to 1.7 m/s) while facing face_dir. The two directions are chosen
+separately, so the character may have to walk sideways or backward. A new
+random command (direction, speed and facing) is chosen every 4 to 7 s.
+
+check_success: the horizontal root velocity is within 0.3 m/s of
+tar_speed * tar_dir, and the heading is within 30 degrees of face_dir.
