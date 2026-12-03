@@ -41,8 +41,9 @@ Running step 0 in oracle mode too means the two modes differ only in scoring and
 1. Generate K candidates with `generate_until_pass`, in parallel.
    - The round 1 prompt is the template, plus the fixed success check, plus the task text.
    - Later rounds also include the best-so-far module's code and its training summary (`summarize.py`), plus one
-     line comparing the previous round's candidates with the best so far, such as their final `Llm_Succ_Frac`
-     against the best so far's. That line is built in `loop.py`, not `summarize.py`.
+     line comparing the previous round's candidates with the best so far on the round's score (step 3): final
+     `Llm_Succ_Frac` in designer mode, and the yardstick (`Loc_Succ_Rate` or `Steer_Both_Ok_Rate`) in oracle
+     mode. That line is built in `loop.py`, not `summarize.py`.
 2. For each passing candidate, write an env config: a copy of the task's LLM env YAML, with `task_code_file`
    pointing to the candidate and `success_code_file` to the fixed check. Then train it with `run.py` for
    `screen_samples`. One run at a time (one GPU).
